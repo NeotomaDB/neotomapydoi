@@ -21,12 +21,13 @@ The script can be run as:
 import argparse
 import json
 import os
+import sys
 import traceback
 from datetime import UTC, datetime
 
 import psycopg2
 import psycopg2.extras
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 import neotomadoi
 
@@ -52,17 +53,19 @@ def parse_args():
                         help='Show the program\'s version number and exit.')
     parser.add_argument('-o', '--output',
                         default = 'minting',
-                        nargs = 1,
                         type = str,
                         help = 'Provide an output file prefix for the minting report (including the log, errors and updates).')
     parser.add_argument('-u', '--update',
                         action = "store_true",
                         help = 'Update the DataCite Metadata if a DOI record exists already? (Default is False, records will not be updated)')
+    parser.add_argument('-f', '--force',
+                        action = "store_true",
+                        default = False,
+                        help = 'Force publish even if the dataset was submitted less than 2 days ago. Can only be used with -d (specific datasets).')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('-w', '--weeks',
                         type = int,
                         default = 2,
-                        nargs = 1,
                         help = 'Time lag in weeks for dataset minting.')
     group.add_argument('-d', '--datasets',
                         type = lambda x: [int(y) for y in x.split(',')],
@@ -70,16 +73,46 @@ def parse_args():
                         help = 'Dataset id  (or comma separated ids) to be minted.')
 
     args = parser.parse_args()
+    if args.force and not args.datasets:
+        parser.error("-f/--force can only be used with -d/--datasets.")
     return args
+
+def _database_name(args):
+    """Name the database this run will actually connect to.
+
+    `-t/--tank` selects which connection string is read, but the database itself
+    is whatever that string names. In the deployed dev stack DBAUTH points at
+    the holding tank, so reporting the flag alone would print "Production" for a
+    run against `neotomatank`. Read the same value `neo_connect()` does.
+    """
+    key = "DBAUTH_TEST" if args.tank else "DBAUTH"
+    secrets = {**dotenv_values(), **os.environ}
+    try:
+        conn = json.loads(secrets[key])
+        return f"{conn.get('database', '?')} on {conn.get('host', '?')}"
+    except (KeyError, ValueError, TypeError):
+        return f"unknown ({key} missing or unreadable)"
 
 def printargs(args, datasetids):
     runstart = datetime.now(UTC).isoformat()
     print("*** Neotoma DOI Generator ***")
     print(f"Run: {runstart}")
-    print(f"Database: {'Tank' if args.tank else 'Production'}")
+    print(f"Database: {_database_name(args)}")
     print(f"DataCite: {'Production' if args.mint else 'Sandbox'}")
     print(f"Datasets: {len(datasetids)} to process")
     print("-" * 50)
+
+def _existing_dois(con, datasetid):
+    """Return the DOIs already recorded for a dataset in `ndb.datasetdoi`.
+
+    `-d` bypasses the `dsdoi.doi IS NULL` filter in `ds_timeslice.sql`, and the
+    object-level check reads `doi.doimeta`, which a first mint never writes. This
+    is the lookup that stops a re-run from minting a second DOI for the dataset.
+    """
+    with con.cursor() as cur:
+        cur.execute("SELECT doi FROM ndb.datasetdoi WHERE datasetid = %s ORDER BY recdatecreated",
+                    (datasetid,))
+        return [row[0] for row in cur.fetchall()]
 
 def main(args):
     runstart = datetime.now(UTC).isoformat()
@@ -107,8 +140,17 @@ def main(args):
 
     _ = printargs(args, datasetids)
 
+    errors = 0
+    skipped = 0
     for dataset_id in datasetids:
         try:
+            # Never mint a second DOI for a dataset that already has one. `-u` opts out.
+            existing = [] if args.update else _existing_dois(con, dataset_id)
+            if existing:
+                skipped += 1
+                print(f"○ Dataset {dataset_id}: Skipped (already has DOI: {', '.join(existing)})")
+                continue
+
             # Create and configure DOI object
             doi_obj = neotomadoi.neotomaDOI(datasetid=dataset_id, defaults="neotomadoi.yaml")
             doi_obj.set_user(datacite_meta)
@@ -123,7 +165,7 @@ def main(args):
 
             # Mint or update
             if not doi_obj.identifiers or args.update:
-                result = doi_obj.mint_doi()
+                result = doi_obj.mint_doi(force=args.force)
                 # Log based on action
                 log_file = f"{args.output}_{runstart}_{result['action']}.log"
                 with open(log_file, "a", encoding="UTF-8") as f:
@@ -141,7 +183,15 @@ def main(args):
             else:
                 print(f"○ Dataset {dataset_id}: Skipped (already has DOI: {doi_obj.identifiers.get('identifier')})")
 
+        except neotomadoi.DatasetNotReady as e:
+            # Not a fault: the dataset simply is not ready to be minted yet.
+            # Log it and carry on so one such record cannot block the rest of
+            # the run. No errored.log entry, and no effect on the exit code.
+            skipped += 1
+            print(f"○ Dataset {dataset_id}: Skipped - {str(e)}")
+
         except Exception as e:
+            errors += 1
             print(f"✗ Dataset {dataset_id}: Failed - {str(e)}")
             with open(f"{args.output}_{runstart}_errored.log", "a", encoding="UTF-8") as f:
                 json.dump({
@@ -152,18 +202,9 @@ def main(args):
                 f.write("\n")
 
     print("-" * 50)
-    print("Processing complete")
+    print(f"Processing complete: {len(datasetids) - errors - skipped} ok, "
+          f"{skipped} skipped, {errors} failed")
+    return 1 if errors else 0
 
 if __name__ == '__main__':
-    args = parse_args()
-else:
-    # For testing in the Python environment:
-    class args:
-        tank = False
-        mint = True
-        weeks = [1]
-        datasets = [[66173,66174,66175,66176]]
-        output = 'minting'
-        update = False
-
-main(args)
+    sys.exit(main(parse_args()))

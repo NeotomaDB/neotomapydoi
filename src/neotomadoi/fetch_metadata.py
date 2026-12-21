@@ -291,7 +291,9 @@ def neo_size(con: psycopg2.connect, self) -> object:
     query = """
         SELECT download
         FROM doi.frozen
-        WHERE datasetid = %(datasetid)s;
+        WHERE datasetid = %(datasetid)s
+        ORDER BY recdatecreated DESC
+        LIMIT 1;
     """
     with con.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
         cur.execute(query, {"datasetid": self.datasetid})
@@ -462,27 +464,34 @@ def neo_contributors(con: psycopg2.connect, self) -> list:
 def neo_identifier(con: psycopg2.connect, self) -> object:
     """_Return the dataset identifier (DOI)_
 
+    Read from `ndb.datasetdoi`, which every mint writes; `doi.doimeta` is missing
+    thousands of minted datasets. With credentials set, only DOIs under the
+    current DataCite mode's prefix count, so sandbox and production never mix.
+
+    Sets `self.doi_count` (matches under that prefix) and `self.doi_rows` (all
+    DOIs recorded for the dataset).
+
     Args:
         con (psycopg2.connect): _A valid connection the the Neotoma database._
 
     Returns:
-        object: _An object with the dataset DOI._
+        object: _An object with the newest matching DOI, or an empty dict._
     """
     query = """
-        SELECT doi as identifier,
-        'DOI' as "identifierType"
-        FROM doi.doimeta
+        SELECT doi
+        FROM ndb.datasetdoi
         WHERE datasetid = %(datasetid)s
-        LIMIT 1;
+        ORDER BY recdatecreated DESC;
     """
     with con.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
         cur.execute(query, {"datasetid": self.datasetid})
-        response = cur.fetchone()
-        if response:
-            doi = dict(response)
-        else:
-            doi = {}
-    return doi
+        dois = [row["doi"] for row in cur.fetchall()]
+    self.doi_rows = len(dois)
+    if self.client is not None:
+        handle = self.client.mode(self.dataciteMode).get("handle")
+        dois = [doi for doi in dois if doi.startswith(f"{handle}/")]
+    self.doi_count = len(dois)
+    return {"identifier": dois[0], "identifierType": "DOI"} if dois else {}
 
 
 def neo_description(con: psycopg2.connect, self) -> object:
