@@ -65,7 +65,7 @@ from ship_logs import ship_logs  # noqa: E402
 # `ds_timeslice.sql`'s predicates, with its `recdatecreated` window inverted
 # rather than merely widened. The scheduled run takes everything newer than two
 # weeks; this takes everything older. The two sets are disjoint by construction,
-# so a long backfill cannot race a Mon/Wed/Fri scheduled run into minting the
+# so a long backfill cannot race the daily scheduled run into minting the
 # same dataset twice, and a dataset still inside its normal window is left to
 # the scheduler rather than pulled forward by the backfill.
 #
