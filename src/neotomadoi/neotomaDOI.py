@@ -2,7 +2,6 @@ from datetime import datetime, timedelta
 from json import dumps, load
 from warnings import warn
 
-import deepdiff.diff as dd
 import jsonschema
 import psycopg2
 import psycopg2.extras
@@ -16,6 +15,7 @@ from .credentials import credentials
 from .databaseMode import databaseMode
 from .dataciteTestMode import dataciteTestMode
 from .exceptions import DatasetNotReady
+from .freeze_diff import OPENALEX, metadata_changes, next_version, snapshot_changes
 from .fetch_metadata import (
     neo_contributors,
     neo_creators,
@@ -75,6 +75,11 @@ class neotomaDOI:
                                VALUES (%(doi)s, %(meta)s, %(datasetid)s)
                                ON CONFLICT (doi, datasetid) DO NOTHING;"""
 
+    _INSERT_DOI_HISTORY_ = """INSERT INTO doi.doihistory
+                                (doi, datasetid, datacite_mode, version, change_type, meta, frozen_at)
+                              VALUES (%(doi)s, %(datasetid)s, %(mode)s, %(version)s,
+                                      %(change_type)s, %(meta)s, %(frozen_at)s);"""
+
     def __init__(self, datasetid: int, defaults: str = None):
         if defaults:
             with open(defaults) as file:
@@ -96,6 +101,8 @@ class neotomaDOI:
             "formats": self.defaults.get("formats"),
         }
         self.meta = {}
+        self.doi_count = 0
+        self.doi_rows = 0
         self.schema = None
         self.client = None
         self.datacite_url = dataciteTestMode.test
@@ -219,10 +226,8 @@ class neotomaDOI:
             try:
                 self.get_activity()
             except Exception as e:
-                raise ValueError(
-                    f"Dataset {self.datasetid}: Failed to fetch '{field_name}' metadata. "
-                    f"Error: {type(e).__name__}: {str(e)}"
-                ) from e
+                # History only; a DOI from the other DataCite system has none here.
+                warn(f"Dataset {self.datasetid}: no DOI activity: {e}", UserWarning)
 
             try:
                 self.get_meta()
@@ -383,8 +388,13 @@ class neotomaDOI:
 
         if self.identifiers:
             dois = self.identifiers.get("identifier")
+            auth = None
+            if self.client is not None:
+                account = self.client.mode(self.dataciteMode)
+                auth = (account.get("username"), account.get("pw"))
             doi_call = requests.get(
                 self.dataciteMode.value + dois,
+                auth=auth,
                 headers={
                     "Content-Type": "application/vnd.api+json",
                     "User-Agent": "Neotoma Paleoecology Database DOI System/0.1.0 (Linux; Python v3.11) email:goring@wisc.edu",
@@ -392,6 +402,7 @@ class neotomaDOI:
             )
             if doi_call.status_code == 200:
                 self.meta = doi_call.json().get("data").get("attributes")
+                return self.meta
             else:
                 if self.dataciteMode.name == "prod":
                     print("Production mode is set, this DOI is not resolving.")
@@ -404,22 +415,63 @@ class neotomaDOI:
         else:
             raise ValueError("There is no DOI currently associated with this object.")
 
+    def changes(self, con) -> dict:
+        """_What differs between this dataset now and what its DOI describes._
+
+        Needs `update()` and `get_meta()` to have run. The stored side is the
+        snapshot recorded for the last version sent, or the newest freeze.
+
+        Returns:
+            dict: `data` and `metadata` lists (empty when unchanged), `snapshot`
+            (whether a new freeze is needed) and `frozen_at`.
+        """
+        query = """
+            SELECT f.download, f.recdatecreated, df.record::jsonb AS current
+            FROM doi.frozen AS f
+            LEFT JOIN doi.doifreeze(ARRAY[%(datasetid)s]) AS df ON df.datasetid = f.datasetid
+            WHERE f.datasetid = %(datasetid)s
+            ORDER BY f.recdatecreated DESC
+            LIMIT 1;
+        """
+        with con.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            cur.execute(query, {"datasetid": self.datasetid})
+            row = cur.fetchone()
+        if row is None:
+            raise ValueError(f"Dataset {self.datasetid} has a DOI but no freeze to compare.")
+        if row["current"] is None:
+            raise ValueError(f"doi.doifreeze() returns nothing for dataset {self.datasetid}.")
+        found = snapshot_changes(row["download"], row["current"])
+        fields = self.meta_diff()
+        return {
+            "data": found["data"],
+            "metadata": found["metadata"] + fields,
+            "snapshot": bool(found["data"] or found["metadata"]),
+            "frozen_at": row["recdatecreated"],
+        }
+
     def update_doi(self) -> dict:
-        """Update an existing DOI's metadata.
+        """Send a new version of an existing DOI, only if the dataset changed.
+
+        The new freeze and the `doi.doihistory` row are committed only after
+        DataCite accepts the update, so a failed send is detected again next time.
+        Earlier freezes are never removed.
 
         Returns:
             dict: {
-                "action": "updated",
+                "action": "updated", "unchanged" or "skipped",
                 "doi": str,
                 "old_version": str,
                 "new_version": str,
                 "message": str
             }
+
+        Raises:
+            requests.RequestException: _DataCite rejected the update._
         """
         assert self.client is not None, (
             "Requires a valid DataCite client. Must call `set_user()` before updating."
         )
-        assert self.identifiers is not None, (
+        assert self.identifiers, (
             "Cannot update - no existing DOI found. Use mint_doi() instead"
         )
         assert self.data.get("creators") is not None, (
@@ -427,55 +479,75 @@ class neotomaDOI:
         )
         self._check_data_state("update_doi()")
 
-        if not self.is_frozen():
-            print(f"Dataset {self.datasetid} not frozen. Freezing now...")
-            self.freeze_data()
-
-        self.validate()
-
         doi = self.identifiers.get("identifier")
+        if self.doi_count > 1:
+            return self._not_sent(
+                "skipped", f"dataset has {self.doi_count} DOIs; needs curation"
+            )
+
+        # A field that failed to load would otherwise be sent as a removal.
+        missing = [k for k in ("contributors", "titles", "subjects", "geoLocations",
+                               "relatedIdentifiers", "dates", "descriptions")
+                   if self.data.get(k) is None]
+        if missing:
+            raise ValueError(f"Could not load {', '.join(missing)}; not updating {doi}.")
+
         self.get_meta()
-
-        old_version = self.meta.get("version")
-
-        if old_version:
-            version = old_version.split(".")
-            version[1] = int(version[1]) + 1
-            new_version = ".".join([str(i) for i in version])
-        else:
-            new_version = "1.1"
-
-        self.data["version"] = new_version
-
-        payload = {
-            "data": {"type": "dois", "attributes": self.data, "action": "update"}
-        }
+        con = neo_connect(tank=(self.databaseMode.name == "tank"))
         try:
+            found = self.changes(con)
+            if not (found["data"] or found["metadata"]):
+                return self._not_sent("unchanged", f"{doi} is up to date")
+
+            old_version = self.meta.get("version")
+            new_version = next_version(old_version, bool(found["data"]))
+            frozen_at = found["frozen_at"]
+            if found["snapshot"]:
+                frozen_at = self.freeze_data(force=True, con=con)
+
+            attributes = dict(self.data)
+            attributes["sizes"] = neo_size(con, self)
+            attributes["version"] = new_version
+            # The year of first publication does not move with later versions.
+            if self.meta.get("publicationYear"):
+                attributes["publicationYear"] = str(self.meta["publicationYear"])
+            # OpenAlex is rate limited: keep existing topics if none came back.
+            if not any(s.get("subjectScheme") == OPENALEX for s in attributes["subjects"]):
+                attributes["subjects"] = attributes["subjects"] + [
+                    s for s in self.meta.get("subjects", [])
+                    if s.get("subjectScheme") == OPENALEX
+                ]
+            if self.schema is not None:
+                jsonschema.validate(instance=attributes, schema=self.schema)
+            else:
+                schema45.validator.validate(attributes)
+
+            # Written before the send, so a database problem stops it from happening.
+            with con.cursor() as cur:
+                cur.execute(
+                    self._INSERT_DOI_HISTORY_,
+                    {
+                        "doi": doi,
+                        "datasetid": self.datasetid,
+                        "mode": self.dataciteMode.name,
+                        "version": new_version,
+                        "change_type": "data" if found["data"] else "metadata",
+                        "meta": Json(attributes),
+                        "frozen_at": frozen_at,
+                    },
+                )
+            account = self.client.mode(self.dataciteMode)
             modifier = requests.put(
-                self.dataciteMode.value + self.identifiers.get("identifier"),
+                self.dataciteMode.value + doi,
                 headers={"Content-Type": "application/vnd.api+json"},
-                auth=(
-                    self.client.mode(self.dataciteMode).get("username"),
-                    self.client.mode(self.dataciteMode).get("pw"),
-                ),
-                data=dumps(payload),
+                auth=(account.get("username"), account.get("pw")),
+                data=dumps({"data": {"type": "dois", "attributes": attributes}}),
             )
             if modifier.status_code != 200:
-                raise requests.RequestException(
-                    f"Failed to modify DOI: {modifier.text}"
-                )
-            else:
-                print(
-                    f"Successful PUT update for dataset {self.datasetid} to {self.identifiers['identifier']}"
-                )
-                response = modifier.json()
-                assert response.get("data").get("id") == doi
-                self.meta = self.get_meta()
-                self._save_doi_to_database()
-                self._update_doi_meta()
-                self.get_activity()
-        except Exception as e:
-            print(e)
+                raise requests.RequestException(f"Failed to modify DOI: {modifier.text}")
+            con.commit()
+        finally:
+            con.close()  # Anything uncommitted is rolled back.
 
         return {
             "action": "updated",
@@ -485,13 +557,26 @@ class neotomaDOI:
             "message": f"Successfully updated DOI {doi} from v{old_version} to v{new_version}",
         }
 
+    def _not_sent(self, action: str, reason: str) -> dict:
+        version = self.meta.get("version") if self.meta else None
+        return {
+            "action": action,
+            "doi": (self.identifiers or {}).get("identifier"),
+            "old_version": version,
+            "new_version": version,
+            "version": version,
+            "message": f"Nothing sent: {reason}",
+        }
+
     def get_activity(self):
         """_Pull in the DataCite DOI activity_
         If the dataset has a prior identifier, then we request this history
         of that dataset from DataCite and add it to the `activity` property.
         """
         if self.identifiers:
-            self.activity = activity(doi=self.identifiers.get("identifier"))
+            self.activity = activity(
+                doi=self.identifiers.get("identifier"), base_url=self.dataciteMode.value
+            )
         else:
             self.activity = []
 
@@ -527,29 +612,21 @@ class neotomaDOI:
         # stale snapshot to the DOI it eventually receives.
         submitted = self._submission_dates()
 
+        # If we're `minting` but the dataset already has a DOI, then we need to update.
+        # This comes before freezing: update_doi() decides whether to freeze.
+        if self.identifiers:
+            self.get_meta()
+            if self.meta.get("isActive", False) or self.dataciteMode.name == "prod":
+                return self.update_doi()
+            return self._not_sent("skipped", "DOI already exists and is inactive in test mode")
+
+        # A permanent second DOI must never come from a prefix mismatch.
+        if self.dataciteMode.name == "prod" and self.doi_rows:
+            return self._not_sent("skipped", "dataset already has a DOI in ndb.datasetdoi")
+
         if not self.is_frozen():
             print(f"Dataset {self.datasetid} not frozen. Freezing now...")
             self.freeze_data()
-
-        # If we're `minting` but the dataset already has a DOI, then we need to update.
-        if self.identifiers:
-            self.get_meta()
-            if self.meta.get("isActive", False):
-                # If a DOI has been minted and the DOI is active, update the DOI.
-                updated = self.update_doi()
-                return updated
-            elif (
-                self.meta.get("isActive", True) is False
-                and self.dataciteMode.name == "prod"
-            ):
-                return self.update_doi()
-            else:
-                return {
-                    "action": "skipped",
-                    "doi": self.identifiers.get("identifier"),
-                    "version": self.meta.get("version", "unknown"),
-                    "message": f"DOI already exists and is inactive in test mode",
-                }
 
         _ = self.validate()
 
@@ -565,11 +642,6 @@ class neotomaDOI:
             else:
                 print(f"Warning: Dataset {self.datasetid} was submitted less than 2 days ago. "
                       f"DOI will be drafted, not published. Use -f to force publish.")
-        if self.meta.get("isActive", True) is False:
-            # The dataset has been drafted, but we want to publish now.
-            # If there is no `meta` element, then we continue to ignore it.
-            payload["attributes"]["event"] = "publish"
-            payload["attributes"]["doi"] = self.identifiers.get("identifier")
         payload["attributes"]["prefix"] = self.client.mode(self.dataciteMode).get(
             "handle"
         )
@@ -680,10 +752,9 @@ class neotomaDOI:
         except Exception as e:
             print(e)
 
-    def meta_diff(self):
-        current = self.data
-        old = self.meta[0]
-        self.meta_diff = dd.DeepDiff(old, current, ignore_order=True)
+    def meta_diff(self) -> list:
+        """_Names of the DataCite properties that differ from the published record._"""
+        return metadata_changes(self.meta, self.data)
 
     def deactivate(self):
         if self.identifiers:
@@ -751,36 +822,43 @@ class neotomaDOI:
             else:
                 return False
 
-    def freeze_data(self, force: bool = False):
-        if self.datasetid:
-            if not self.is_frozen():
-                con = neo_connect(tank=(self.databaseMode.name == "tank"))
-                freeze = """
-                    INSERT INTO doi.frozen (datasetid, download, recdatecreated)
-                    SELECT df.datasetid,
-                           df.record AS download,
-                        current_timestamp AS recdatecreated
-                    FROM doi.doifreeze(ARRAY[%(datasetid)s]) as df
-                    ON CONFLICT DO NOTHING;
-                """
-                with con.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-                    cur.execute(freeze, {"datasetid": self.datasetid})
-                    cur.execute(
-                        "SELECT * FROM doi.frozen WHERE datasetid = %(datasetid)s;",
-                        {"datasetid": self.datasetid},
-                    )
-                    frozen_result = cur.fetchall()
-                con.commit()
-                self.is_frozen = True
-                if len(frozen_result) > 0:
-                    print("Dataset frozen.")
-                    self.data["sizes"] = neo_size(con, self)
-            else:
-                warn(
-                    "This dataset has already been frozen in the database. You must override manually.",
-                    UserWarning,
-                )
-        else:
+    def freeze_data(self, force: bool = False, con=None):
+        """_Store a snapshot of the dataset in `doi.frozen`._
+
+        Args:
+            force (bool): Add a new snapshot even if one exists. Old ones are kept.
+            con: Use this connection and leave committing to the caller.
+
+        Returns:
+            The `recdatecreated` of the new snapshot, or None if none was added.
+        """
+        if not self.datasetid:
             raise ValueError(
                 "Dataset must have a valid datasetid and be in Neotoma to freeze the dataset."
             )
+        if not force and self.is_frozen():
+            warn(
+                "This dataset has already been frozen in the database. Use force=True to add a new freeze.",
+                UserWarning,
+            )
+            return None
+        own = con is None
+        if own:
+            con = neo_connect(tank=(self.databaseMode.name == "tank"))
+        freeze = """
+            INSERT INTO doi.frozen (datasetid, download, recdatecreated)
+            SELECT df.datasetid,
+                   df.record AS download,
+                current_timestamp AS recdatecreated
+            FROM doi.doifreeze(ARRAY[%(datasetid)s]) as df
+            RETURNING recdatecreated;
+        """
+        with con.cursor() as cur:
+            cur.execute(freeze, {"datasetid": self.datasetid})
+            added = cur.fetchone()
+        if own:
+            con.commit()
+        if added:
+            print("Dataset frozen.")
+            self.data["sizes"] = neo_size(con, self)
+        return added[0] if added else None

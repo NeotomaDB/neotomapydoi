@@ -19,7 +19,7 @@ class activity:
 
     """
 
-    def __init__(self, doi: str):
+    def __init__(self, doi: str, base_url: str = "https://api.datacite.org/dois/"):
         """_Create a new activity object._
 
         Example:
@@ -31,11 +31,12 @@ class activity:
 
         Args:
             doi (str): _A valid DOI string._
+            base_url (str): _The DataCite DOI endpoint, production by default._
 
         Raises:
             requests.RequestException: _Is DOI activity available for this object?_
         """
-        url = f"https://api.datacite.org/dois/{doi}/activities"
+        url = f"{base_url}{doi}/activities"
         activities = get(url)
         if activities.status_code != 200:
             raise RequestException(f"Failed to obtain DOI activity: {activities.text}")
