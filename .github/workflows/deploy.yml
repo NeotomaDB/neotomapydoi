@@ -17,7 +17,7 @@ on:
         options: [dev, prod]
         default: dev
       schedule_enabled:
-        description: Enable the recurring schedule (Mon/Wed/Fri)
+        description: Enable the recurring schedule (daily)
         type: choice
         options: ["DISABLED", "ENABLED"]
         default: "DISABLED"

@@ -23,7 +23,7 @@ sequenceDiagram
     participant NeotomaDB@{ "type" : "database" }
     participant DataCite@{"type":"boundary"}
 
-    Note left of Batch: Trigger to run Mon/Wed/Fri using Fargate
+    Note left of Batch: Trigger to run daily using Fargate
     Batch->>neotomaPyDOI: Trigger a run (cron)
     neotomaPyDOI->>NeotomaDB: Check for new datasets without DOIs
     NeotomaDB->>neotomaPyDOI: Return datasetids
@@ -88,7 +88,7 @@ uv run ndbdoi.py --tank
 ## Automated Minting
 
 The manual Friday routine — a sandbox pass followed by a production mint — runs
-itself on AWS, on Mondays, Wednesdays and Fridays. The `infrastructure/doi-minter.yaml` CloudFormation stack builds
+itself on AWS, every day. The `infrastructure/doi-minter.yaml` CloudFormation stack builds
 out the architecture described in the sequence diagram above.
 
 ```
@@ -97,7 +97,7 @@ GitHub Actions (deploy.yml)          AWS
   write credentials ────────────────► Secrets Manager
   deploy stack ─────────────────────► CloudFormation
                                         │
-                                        ├─ EventBridge Scheduler ── cron(0 0 ? * MON,WED,FRI *)
+                                        ├─ EventBridge Scheduler ── cron(0 0 * * ? *)
                                         │        │
                                         │        ▼
                                         ├─ ECS Fargate task (private subnets)
@@ -392,11 +392,11 @@ The schedule is set literally in `infrastructure/doi-minter.yaml`, on the
 `Schedule` resource:
 
 ```yaml
-ScheduleExpression: cron(0 0 ? * MON,WED,FRI *)
+ScheduleExpression: cron(0 0 * * ? *)
 ScheduleExpressionTimezone: America/Los_Angeles
 ```
 
-Midnight Pacific on Mondays, Wednesdays and Fridays. Changing it means editing
+Midnight Pacific every day. Changing it means editing
 the template and redeploying, which is deliberate — the schedule is reviewed
 like any other change.
 
@@ -406,7 +406,7 @@ explicitly given, so a parameter's `Default` is only ever read when the stack is
 first created. Editing a `Default` would appear to change the schedule while
 leaving every existing stack untouched. Inlining the value removes that trap.
 
-Running three times a week shortens how long a new dataset waits for its DOI,
+Running daily shortens how long a new dataset waits for its DOI,
 while keeping the 48-hour window for records to settle. It does not mint
 anything sooner than two days after creation — that floor comes from
 `ds_timeslice.sql`, not the schedule. Runs with nothing to do report

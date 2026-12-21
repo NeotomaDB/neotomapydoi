@@ -238,16 +238,16 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: !Sub "neotoma-doi-minting-${Environment}"
-      Description: Neotoma DOI minting run (midnight, Mondays/Wednesdays/Fridays).
+      Description: Neotoma DOI minting run (daily at midnight).
       State: !Ref ScheduleEnabled
       # Literal rather than a stack parameter on purpose. `aws cloudformation
       # deploy` reuses the previous value of any parameter it is not given, so a
       # parameter's Default is only ever read when a stack is first created —
       # editing the Default would silently leave existing stacks on their old
       # schedule. Inlining means a change here always takes effect on deploy.
-      # Midnight Mondays/Wednesdays/Fridays, Pacific. A named IANA zone keeps
+      # Midnight every day, Pacific. A named IANA zone keeps
       # the local time fixed rather than drifting an hour at each DST change.
-      ScheduleExpression: cron(0 0 ? * MON,WED,FRI *)
+      ScheduleExpression: cron(0 0 * * ? *)
       ScheduleExpressionTimezone: America/Los_Angeles
       FlexibleTimeWindow:
         Mode: "OFF"
