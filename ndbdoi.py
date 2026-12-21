@@ -102,6 +102,18 @@ def printargs(args, datasetids):
     print(f"Datasets: {len(datasetids)} to process")
     print("-" * 50)
 
+def _existing_dois(con, datasetid):
+    """Return the DOIs already recorded for a dataset in `ndb.datasetdoi`.
+
+    `-d` bypasses the `dsdoi.doi IS NULL` filter in `ds_timeslice.sql`, and the
+    object-level check reads `doi.doimeta`, which a first mint never writes. This
+    is the lookup that stops a re-run from minting a second DOI for the dataset.
+    """
+    with con.cursor() as cur:
+        cur.execute("SELECT doi FROM ndb.datasetdoi WHERE datasetid = %s ORDER BY recdatecreated",
+                    (datasetid,))
+        return [row[0] for row in cur.fetchall()]
+
 def main(args):
     runstart = datetime.now(UTC).isoformat()
     load_dotenv()
@@ -132,6 +144,13 @@ def main(args):
     skipped = 0
     for dataset_id in datasetids:
         try:
+            # Never mint a second DOI for a dataset that already has one. `-u` opts out.
+            existing = [] if args.update else _existing_dois(con, dataset_id)
+            if existing:
+                skipped += 1
+                print(f"○ Dataset {dataset_id}: Skipped (already has DOI: {', '.join(existing)})")
+                continue
+
             # Create and configure DOI object
             doi_obj = neotomadoi.neotomaDOI(datasetid=dataset_id, defaults="neotomadoi.yaml")
             doi_obj.set_user(datacite_meta)
