@@ -17,12 +17,12 @@ on:
         options: [dev, prod]
         default: dev
       schedule_enabled:
-        description: Enable the recurring schedule (daily)
+        description: Daily MINTING of new DOIs, 00:00 Pacific (DISABLED turns it off)
         type: choice
         options: ["DISABLED", "ENABLED"]
         default: "DISABLED"
       update_schedule_enabled:
-        description: Enable the daily DOI update run (sends new versions)
+        description: Daily UPDATES to changed DOIs, 01:00 Pacific (DISABLED turns it off)
         type: choice
         options: ["DISABLED", "ENABLED"]
         default: "DISABLED"
