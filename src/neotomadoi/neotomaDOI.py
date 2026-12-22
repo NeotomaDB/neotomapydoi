@@ -399,6 +399,7 @@ class neotomaDOI:
                     "Content-Type": "application/vnd.api+json",
                     "User-Agent": "Neotoma Paleoecology Database DOI System/0.1.0 (Linux; Python v3.11) email:goring@wisc.edu",
                 },
+                timeout=60,
             )
             if doi_call.status_code == 200:
                 self.meta = doi_call.json().get("data").get("attributes")
@@ -425,16 +426,24 @@ class neotomaDOI:
             dict: `data` and `metadata` lists (empty when unchanged), `snapshot`
             (whether a new freeze is needed) and `frozen_at`.
         """
+        # The freeze behind the version last sent. A newer freeze that was never
+        # sent must not hide a change. Without history, the newest one.
         query = """
             SELECT f.download, f.recdatecreated, df.record::jsonb AS current
             FROM doi.frozen AS f
             LEFT JOIN doi.doifreeze(ARRAY[%(datasetid)s]) AS df ON df.datasetid = f.datasetid
             WHERE f.datasetid = %(datasetid)s
-            ORDER BY f.recdatecreated DESC
+            ORDER BY (f.recdatecreated = (
+                SELECT h.frozen_at FROM doi.doihistory AS h
+                WHERE h.doi = %(doi)s AND h.datacite_mode = %(mode)s
+                ORDER BY h.sent_at DESC LIMIT 1)) DESC NULLS LAST,
+                f.recdatecreated DESC
             LIMIT 1;
         """
         with con.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-            cur.execute(query, {"datasetid": self.datasetid})
+            cur.execute(query, {"datasetid": self.datasetid,
+                                "doi": self.identifiers.get("identifier"),
+                                "mode": self.dataciteMode.name})
             row = cur.fetchone()
         if row is None:
             raise ValueError(f"Dataset {self.datasetid} has a DOI but no freeze to compare.")
@@ -448,6 +457,31 @@ class neotomaDOI:
             "snapshot": bool(found["data"] or found["metadata"]),
             "frozen_at": row["recdatecreated"],
         }
+
+    def version_conflict(self, con) -> str:
+        """_Why DataCite's version disagrees with what was recorded here, if it does._
+
+        An update DataCite accepted but never confirmed leaves no history row,
+        and sending it again would add a second version. Needs `get_meta()`.
+
+        Returns:
+            str: The reason, or None when the two agree.
+        """
+        query = """
+            SELECT version FROM doi.doihistory
+            WHERE doi = %(doi)s AND datacite_mode = %(mode)s
+            ORDER BY sent_at DESC LIMIT 1;
+        """
+        doi = self.identifiers.get("identifier")
+        with con.cursor() as cur:
+            cur.execute(query, {"doi": doi, "mode": self.dataciteMode.name})
+            row = cur.fetchone()
+        published = self.meta.get("version") or "1.0"
+        if row and row[0] != published:
+            return f"DataCite has v{published} but history has v{row[0]}; check {doi}"
+        if not row and int(published.partition(".")[0]) >= 2:
+            return f"DataCite has v{published} with no history; check {doi}"
+        return None
 
     def update_doi(self) -> dict:
         """Send a new version of an existing DOI, only if the dataset changed.
@@ -495,6 +529,9 @@ class neotomaDOI:
         self.get_meta()
         con = neo_connect(tank=(self.databaseMode.name == "tank"))
         try:
+            conflict = self.version_conflict(con)
+            if conflict:
+                return self._not_sent("skipped", conflict)
             found = self.changes(con)
             if not (found["data"] or found["metadata"]):
                 return self._not_sent("unchanged", f"{doi} is up to date")
@@ -542,6 +579,7 @@ class neotomaDOI:
                 headers={"Content-Type": "application/vnd.api+json"},
                 auth=(account.get("username"), account.get("pw")),
                 data=dumps({"data": {"type": "dois", "attributes": attributes}}),
+                timeout=60,
             )
             if modifier.status_code != 200:
                 raise requests.RequestException(f"Failed to modify DOI: {modifier.text}")

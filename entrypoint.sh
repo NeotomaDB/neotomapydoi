@@ -13,6 +13,22 @@
 
 set -uo pipefail
 
+# `TASK=update` sends new versions of changed DOIs instead of minting. Which
+# database and DataCite it uses follows the stack, never the arguments.
+if [ "${TASK:-mint}" = "update" ]; then
+  case "${NEOTOMA_ENVIRONMENT:-}" in
+    prod) set -- --production "$@" ;;
+    dev)  ;;
+    *)    echo "NEOTOMA_ENVIRONMENT must be dev or prod for updates."; exit 2 ;;
+  esac
+  case "${UPDATE_MODE:-report}" in
+    execute) set -- --execute "$@" ;;
+    report)  ;;
+    *)       echo "UPDATE_MODE must be report or execute."; exit 2 ;;
+  esac
+  exec python scripts/update_changed.py "$@"
+fi
+
 GATE_ONLY="${GATE_ONLY:-0}"
 
 # Arguments are forwarded verbatim to both passes, and the second pass adds `-m`.
