@@ -40,6 +40,40 @@ def test_repeated_entries_and_number_format_are_not_changes():
     assert changed(stored, current({**SAMPLE, "depth": 5.0})) == set()
 
 
+def test_new_row_ids_alone_are_not_changes():
+    stored = current({**SAMPLE, "ages": [{"age": 100, "chronologyid": 1}]})
+    now = current({**SAMPLE, "sampleid": 2, "ages": [{"age": 100, "chronologyid": 9}]})
+    assert changed(stored, now) == set()
+
+
+def test_author_order_is_content():
+    ab = {"creators": [{"name": "A"}, {"name": "B"}]}
+    assert metadata_changes(ab, {"creators": ab["creators"][::-1]}) == ["creators"]
+
+
+def test_small_measurements_stay_distinct():
+    def with_value(v):
+        return current({**SAMPLE, "datum": [{"variablename": "Picea", "value": v}]})
+    assert changed(with_value(1e-7), with_value(2e-7)) == {"data"}
+    assert changed(with_value(0.3), with_value(0.1 + 0.2)) == set()
+
+
+def test_analysts_swapped_between_samples_are_a_change():
+    def pair(first, second):
+        now = current({**SAMPLE, "depth": 1, "sampleanalyst": [{"contactname": first}]})
+        now["data"]["samples"].append(
+            {**SAMPLE, "depth": 2, "sampleanalyst": [{"contactname": second}]})
+        return now
+    assert changed(pair("A", "B"), pair("B", "A")) == {"metadata"}
+
+
+def test_removals_are_seen_across_layouts():
+    nothing = current()
+    nothing["data"]["samples"] = []
+    assert "data" in changed(legacy(), nothing)
+    assert "data" in changed(legacy(), current({**SAMPLE, "datum": []}))
+
+
 def test_changed_value_is_a_data_change():
     sample = deepcopy(SAMPLE)
     sample["datum"][0]["value"] = 4

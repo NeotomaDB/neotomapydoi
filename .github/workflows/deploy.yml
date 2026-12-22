@@ -21,6 +21,11 @@ on:
         type: choice
         options: ["DISABLED", "ENABLED"]
         default: "DISABLED"
+      update_schedule_enabled:
+        description: Enable the daily DOI update run (sends new versions)
+        type: choice
+        options: ["DISABLED", "ENABLED"]
+        default: "DISABLED"
 
 permissions:
   id-token: write
@@ -73,6 +78,7 @@ jobs:
           echo "ENVIRONMENT=$ENVIRONMENT" >> $GITHUB_ENV
           echo "STACK_NAME=neodoi-$ENVIRONMENT" >> $GITHUB_ENV
           echo "SCHEDULE_ENABLED=${{ inputs.schedule_enabled || 'DISABLED' }}" >> $GITHUB_ENV
+          echo "UPDATE_SCHEDULE_ENABLED=${{ inputs.update_schedule_enabled || 'DISABLED' }}" >> $GITHUB_ENV
           if [ "$ENVIRONMENT" = "prod" ]; then
             echo "RDSDB=neotoma" >> $GITHUB_ENV
           else
@@ -167,6 +173,7 @@ jobs:
               "DCiteSecretArn=${{ env.DCITE_ARN }}" \
               "AlertEmail=${{ secrets.ALERT_EMAIL }}" \
               "ScheduleEnabled=${{ env.SCHEDULE_ENABLED }}" \
+              "UpdateScheduleEnabled=${{ env.UPDATE_SCHEDULE_ENABLED }}" \
             --capabilities CAPABILITY_NAMED_IAM \
             --region ${{ env.AWS_REGION }} \
             --no-fail-on-empty-changeset
@@ -182,7 +189,8 @@ jobs:
             echo "| Stack | \`${STACK_NAME}\` |"
             echo "| Image | \`${IMAGE_URI}\` |"
             echo "| Database | \`${RDSDB}\` |"
-            echo "| Recurring schedule | \`${SCHEDULE_ENABLED}\` |"
+            echo "| Minting schedule | \`${SCHEDULE_ENABLED}\` |"
+            echo "| Update schedule | \`${UPDATE_SCHEDULE_ENABLED}\` |"
             echo ""
             echo "Deploying does not run the minter. Use the **Run DOI Minting**"
             echo "workflow to trigger a run."

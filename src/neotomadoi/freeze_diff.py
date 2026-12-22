@@ -19,7 +19,7 @@ from deepdiff import DeepDiff
 # the freeze taken just before minting.
 _IGNORED = {"doi"}
 # Row ids that change when a record is re-entered with the same content.
-_ROW_IDS = {"chroncontrolid", "analysisunitid"}
+_ROW_IDS = {"chroncontrolid", "analysisunitid", "sampleid", "chronologyid"}
 # Fields `doifreeze()` has gained over time. Their absence from a whole stored
 # snapshot says nothing about the data, so they are compared only when the stored
 # snapshot has them. The cost: a dataset's first ever note of one kind is missed.
@@ -68,7 +68,8 @@ def _canonical(value, drop=frozenset(), key=None):
         unique = {json.dumps(v, sort_keys=True): v for v in items}
         return [unique[k] for k in sorted(unique)]
     if isinstance(value, float):
-        value = round(value, 6)
+        # Drops binary noise only: small measurements must stay distinct.
+        value = float(f"{value:.12g}")
         return int(value) if value.is_integer() else value
     if isinstance(value, str):
         value = value.strip()
@@ -87,6 +88,21 @@ def _paths(value, prefix=()):
         for v in value:
             found |= _paths(v, prefix)
     return found
+
+
+def _shared_paths(old, new):
+    """Key paths to compare across the two snapshot layouts.
+
+    A field one side lacks is skipped as a layout difference, unless the other
+    side has nothing at all there, which means the content was removed or added.
+    """
+    a, b = _paths(old), _paths(new)
+    parents_a, parents_b = {p[:-1] for p, _ in a}, {p[:-1] for p, _ in b}
+    return (
+        (a & b)
+        | {(p, d) for p, d in a if p[:-1] not in parents_b}
+        | {(p, d) for p, d in b if p[:-1] not in parents_a}
+    )
 
 
 def _prune(value, keep, prefix=()):
@@ -120,15 +136,22 @@ def _layout(record):
     }
 
 
-def _people(value):
-    """Every analyst and chronology contact entry, wherever it is nested."""
+# What says which sample or chronology a person belongs to. Row ids cannot:
+# they change when a record is re-entered.
+_OWNERS = ("depth", "thickness", "analysisunitname", "chronologyname")
+
+
+def _people(value, owner=None):
+    """Every analyst and chronology contact entry, with what it is attached to."""
     if isinstance(value, list):
-        return [p for v in value for p in _people(v)]
+        return [p for v in value for p in _people(v, owner)]
     if not isinstance(value, dict):
         return []
+    # A dict, so that `_canonical` treats depth 5 and 5.0 as the same owner.
+    owner = {**(owner or {}), **{k: value[k] for k in _OWNERS if value.get(k) is not None}}
     found = []
     for k, v in value.items():
-        found += [v] if k in _PEOPLE else _people(v)
+        found += [[owner, v]] if k in _PEOPLE else _people(v, owner)
     return found
 
 
@@ -174,7 +197,7 @@ def snapshot_changes(stored: dict, current: dict) -> dict:
     """
     old, new = _layout(stored), _layout(current)
     if _is_legacy(stored) != _is_legacy(current):
-        keep = _paths(old) & _paths(new)
+        keep = _shared_paths(old, new)
         old, new = _prune(old, keep), _prune(new, keep)
     new = _without(new, _LATE_FIELDS - _keys(old))
     return {
@@ -204,7 +227,11 @@ def _comparable(field, value):
             {**g, "geoLocationBox": {k: float(v) for k, v in g.get("geoLocationBox", {}).items()}}
             for g in value or []
         ]
-    return _canonical(_only(value, _SENT_KEYS[field]), key=field)
+    value = _only(value, _SENT_KEYS[field])
+    if field == "creators":
+        # Author order is content.
+        return [_canonical(v) for v in value or []]
+    return _canonical(value, key=field)
 
 
 def metadata_changes(published: dict, current: dict) -> list:

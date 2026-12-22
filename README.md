@@ -414,10 +414,25 @@ anything sooner than two days after creation — that floor comes from
 
 To stop a schedule without redeploying:
 
-```bash
-aws scheduler update-schedule --name neotoma-doi-minting-prod \
-  --region us-east-2 --state DISABLED
-```
+Redeploy with the schedule set to `DISABLED`, or disable
+`neotoma-doi-minting-prod` in the EventBridge Scheduler console.
+(`aws scheduler update-schedule --state DISABLED` on its own is rejected: it
+needs the whole schedule definition.)
+
+## Automated DOI updates
+
+A second schedule (`neotoma-doi-updates-<env>`, 01:00 Pacific) runs the same task
+with `TASK=update`. It sends a new version for a dataset that was resubmitted
+since its last freeze, once the latest submission is 7 days old: several edits in
+a week make one version. A data change bumps the major version, a metadata change
+the minor one, and every earlier freeze is kept.
+
+* **By hand:** Actions > **Run DOI Updates**. `report` sends nothing and ends with
+  a `Changed:` line; `execute` sends the ids you list, without the 7-day wait.
+* **Turning it on:** deploy with `update_schedule_enabled` set to `ENABLED`. It
+  and the minting schedule both default to `DISABLED` on every deploy.
+* **Not sent:** datasets with two or more DOIs, and any whose version at DataCite
+  disagrees with `doi.doihistory`. Both are listed as `skipped` in the logs.
 
 ## Neotoma DOI Metadata
 

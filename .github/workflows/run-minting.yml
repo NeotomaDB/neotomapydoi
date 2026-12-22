@@ -60,6 +60,8 @@ jobs:
           echo "LOG_GROUP=$(get_output LogGroupName)" >> $GITHUB_ENV
 
       - name: Start minting task
+        env:
+          DATASETS: ${{ inputs.datasets }}
         run: |
           set -euo pipefail
 
@@ -67,8 +69,8 @@ jobs:
           [ "${{ inputs.mode }}" = "gate-only" ] && GATE_ONLY=1
 
           # entrypoint.sh forwards "$@" to both ndbdoi.py passes.
-          if [ -n "${{ inputs.datasets }}" ]; then
-            CMD=$(jq -nc --arg d "${{ inputs.datasets }}" '["-d", $d]')
+          if [ -n "$DATASETS" ]; then
+            CMD=$(jq -nc --arg d "$DATASETS" '["-d", $d]')
           else
             CMD='[]'
           fi

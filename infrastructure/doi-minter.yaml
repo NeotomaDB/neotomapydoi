@@ -53,6 +53,14 @@ Parameters:
       Leave DISABLED until a manual run has been verified end to end, then
       redeploy with ENABLED to hand the recurring job over to the scheduler.
 
+  UpdateScheduleEnabled:
+    Type: String
+    Default: "DISABLED"
+    AllowedValues: ["ENABLED", "DISABLED"]
+    Description: >
+      The daily run that sends new DOI versions for changed datasets. Leave
+      DISABLED until a report run has been checked.
+
 Resources:
 
   # ---------------------------------------------------------------- logging --
@@ -266,6 +274,36 @@ Resources:
               SecurityGroups: [!Ref TaskSecurityGroup]
               AssignPublicIp: DISABLED
 
+  # An hour after minting. Same task, told to update instead.
+  UpdateSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "neotoma-doi-updates-${Environment}"
+      Description: New DOI versions for datasets resubmitted 7 or more days ago.
+      State: !Ref UpdateScheduleEnabled
+      ScheduleExpression: cron(0 1 * * ? *)
+      ScheduleExpressionTimezone: America/Los_Angeles
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt Cluster.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: >-
+          {"containerOverrides":[{"name":"minter",
+          "environment":[{"name":"TASK","value":"update"},{"name":"UPDATE_MODE","value":"execute"}],
+          "command":["--auto","--limit","0"]}]}
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+        EcsParameters:
+          TaskDefinitionArn: !Ref TaskDefinition
+          LaunchType: FARGATE
+          TaskCount: 1
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              Subnets: !Ref PrivateSubnets
+              SecurityGroups: [!Ref TaskSecurityGroup]
+              AssignPublicIp: DISABLED
+
   # --------------------------------------------------------------- alerting --
 
   AlertTopic:
@@ -322,7 +360,7 @@ Resources:
             # A single quoted string: EventBridge emits one quoted line per
             # template line, so a multi-line template reaches SNS with literal
             # quote characters around every line.
-            InputTemplate: !Sub '"The Neotoma DOI minting run (${Environment}) failed. Task <taskArn> stopped at <stoppedAt>. Reason: <stoppedReason>. Container logs: log group /ecs/neotoma-doi-minter-${Environment} in CloudWatch. Run logs: s3://neotoma-doi-logs-${Environment}-${AWS::AccountId}/"'
+            InputTemplate: !Sub '"A Neotoma DOI minting or update run (${Environment}) failed. Task <taskArn> stopped at <stoppedAt>. Reason: <stoppedReason>. Container logs: log group /ecs/neotoma-doi-minter-${Environment} in CloudWatch. Run logs: s3://neotoma-doi-logs-${Environment}-${AWS::AccountId}/"'
 
   # The task never got as far as running its container (image pull failure,
   # missing secret, no capacity). This produces no exit code, so it needs its
@@ -346,7 +384,7 @@ Resources:
             InputPathsMap:
               taskArn: $.detail.taskArn
               stoppedReason: $.detail.stoppedReason
-            InputTemplate: !Sub '"The Neotoma DOI minting task (${Environment}) failed to start. Task <taskArn>. Reason: <stoppedReason>"'
+            InputTemplate: !Sub '"A Neotoma DOI minting or update task (${Environment}) failed to start. Task <taskArn>. Reason: <stoppedReason>"'
 
 Outputs:
   ClusterName:
